@@ -1,0 +1,12 @@
+id = "kde-desktop"
+name = "KDE Plasma Desktop"
+version = "0.1.0"
+kind = "desktop"
+category = "Desktop"
+description = "Isolated nested KDE Plasma 6 Wayland desktop inside Waydeck (shared $HOME and game saves, isolated KWin/Plasma config & D-Bus)."
+entrypoint = "start-kde-desktop.sh"
+args = []
+requires = ["kwin_wayland", "plasmashell", "bwrap", "dbus-run-session"]
+isolated_dbus = true
+author = "waydeck-dev"
+homepage = "https://github.com/waydeck-dev/waydeck-plugin-kde"
