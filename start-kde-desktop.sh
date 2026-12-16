@@ -4,8 +4,10 @@ set -euo pipefail
 # Isolated nested KDE Plasma Desktop plugin for Waydeck (Moonlight).
 # - Runs KWin Wayland nested inside Waydeck's headless compositor ($WAYLAND_DISPLAY).
 # - Uses its own Wayland socket (wayland-waydeck-kde) and isolated D-Bus bus.
-# - Isolates KDE desktop config files (kwinrc / plasmashellrc / appletsrc / globals) from host.
-# - Breaks the isolated D-Bus `plasma_waitforname` deadlock so `plasmashell` comes up immediately.
+# - Isolates KDE desktop config files (kwinrc / plasmashellrc / appletsrc / globals / kded6rc / baloo) from host.
+# - Tunes KWin 6 LatencyPolicy & disables heavy compositing animations/effects for smooth 60 FPS streaming.
+# - Pins discrete AMD GPU on multi-GPU systems to avoid cross-GPU PCIe copies.
+# - Masks noisy/broken headless D-Bus services (Notifications deadlock, Documents FUSE, KSplash, KDE Connect).
 # - Keeps $HOME, Steam, Lutris, Wine/Proton prefixes, and game saves 100% shared!
 # - Inherits Waydeck's bwrap physical-gamepad masking and PipeWire sink isolation.
 
@@ -38,7 +40,20 @@ KDE_ISOLATED_FILES=(
   kglobalshortcutsrc
   kwinoutputconfig.json
   ksplashrc
+  kded6rc
+  baloofilerc
+  powerdevilrc
+  autostart
 )
+
+# Remove any legacy symlinks for newly isolated entries so we never write through to host ~/.config.
+for kf in "${KDE_ISOLATED_FILES[@]}"; do
+  if [[ -L "$KDE_XDG_DIR/$kf" ]]; then
+    rm -f "$KDE_XDG_DIR/$kf"
+  fi
+done
+# Keep an empty isolated autostart dir so host desktop autostart apps do not launch inside headless KDE.
+mkdir -p "$KDE_XDG_DIR/autostart"
 
 # Symlink all non-KDE entries from host ~/.config into the writable overlay.
 for entry in "$HOME/.config"/* "$HOME/.config"/.[!.]*; do
@@ -64,6 +79,7 @@ ColorScheme=BreezeDark
 
 [KDE]
 SingleClick=false
+AnimationDurationFactor=0
 EOF
 fi
 
@@ -72,11 +88,50 @@ if [[ ! -s "$KDE_XDG_DIR/kwinrc" ]]; then
 [Compositing]
 Backend=OpenGL
 Enabled=true
+LatencyPolicy=High
 
 [Plugins]
 blurEnabled=false
+contrastEnabled=false
 kscreenEnabled=false
+slideEnabled=false
+slidingpopupsEnabled=false
+wobblywindowsEnabled=false
+magiclampEnabled=false
+translucencyEnabled=false
+kwin4_effect_fadeEnabled=false
+kwin4_effect_scaleEnabled=false
+kwin4_effect_maximizeEnabled=false
+
+[Xwayland]
+Scale=1
 EOF
+fi
+
+# Idempotently enforce streaming-optimized KWin 6 & Plasma settings even on existing
+# plugin state directories, while preserving user panel/wallpaper/tiling customizations.
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+  kwriteconfig6 --file "$KDE_XDG_DIR/kwinrc" --group Compositing --key Backend OpenGL
+  kwriteconfig6 --file "$KDE_XDG_DIR/kwinrc" --group Compositing --key Enabled true
+  # LatencyPolicy=High tells KWin 6's RenderLoop to start compositing immediately after
+  # frame callbacks instead of waiting until ~2ms before VSync (prevents 30 FPS half-rate lock).
+  kwriteconfig6 --file "$KDE_XDG_DIR/kwinrc" --group Compositing --key LatencyPolicy High
+  for eff in \
+    blurEnabled \
+    contrastEnabled \
+    kscreenEnabled \
+    slideEnabled \
+    slidingpopupsEnabled \
+    wobblywindowsEnabled \
+    magiclampEnabled \
+    translucencyEnabled \
+    kwin4_effect_fadeEnabled \
+    kwin4_effect_scaleEnabled \
+    kwin4_effect_maximizeEnabled
+  do
+    kwriteconfig6 --file "$KDE_XDG_DIR/kwinrc" --group Plugins --key "$eff" false
+  done
+  kwriteconfig6 --file "$KDE_XDG_DIR/kdeglobals" --group KDE --key AnimationDurationFactor 0
 fi
 
 if [[ ! -s "$KDE_XDG_DIR/ksplashrc" ]]; then
@@ -87,23 +142,73 @@ Theme=None
 EOF
 fi
 
+# Disable Baloo file indexing and unneeded hardware kded6 modules inside the headless session.
+cat > "$KDE_XDG_DIR/baloofilerc" <<'EOF'
+[Basic Settings]
+Indexing-Enabled=false
+EOF
+
+cat > "$KDE_XDG_DIR/kded6rc" <<'EOF'
+[Module-bluedevil]
+autoload=false
+
+[Module-colord]
+autoload=false
+
+[Module-device_automounter]
+autoload=false
+
+[Module-freespacenotifier]
+autoload=false
+
+[Module-kscreen]
+autoload=false
+
+[Module-networkmanagement]
+autoload=false
+
+[Module-plasma-welcome]
+autoload=false
+
+[Module-powerdevil]
+autoload=false
+
+[Module-smart]
+autoload=false
+
+[Module-smbwatcher]
+autoload=false
+
+[Module-touchpad]
+autoload=false
+EOF
+
 # Remove any leftover 0-byte appletsrc from previous single-file bind runs so plasmashell
 # runs its default layout script and creates the taskbar panel & application launcher.
 if [[ -f "$KDE_XDG_DIR/plasma-org.kde.plasma.desktop-appletsrc" && ! -s "$KDE_XDG_DIR/plasma-org.kde.plasma.desktop-appletsrc" ]]; then
   rm -f "$KDE_XDG_DIR/plasma-org.kde.plasma.desktop-appletsrc"
 fi
 
-# Break the classic isolated-DBus KDE deadlock where `plasmashell` asks for
-# `org.freedesktop.Notifications` and dbus-daemon spawns `plasma_waitforname`,
-# which blocks forever waiting for `plasmashell` itself to register the name.
-# Use `/bin/false` so dbus-daemon fails activation immediately (1ms) instead of
-# waiting `service_start_timeout=120000ms` as happens with `/bin/true`.
-NOTIF_SVC="$STATE_DIR/org.kde.plasma.Notifications.service"
-cat > "$NOTIF_SVC" <<'EOF'
+# Break the classic isolated-DBus KDE deadlock (`plasma_waitforname`) and silence noisy
+# headless-only services (Documents FUSE portal, KDE Connect, KSplash) with fast `/bin/false` stubs.
+make_stub_dbus_service() {
+  local svc_name="$1"
+  local out_file="$2"
+  cat > "$out_file" <<EOF
 [D-BUS Service]
-Name=org.freedesktop.Notifications
+Name=$svc_name
 Exec=/bin/false
 EOF
+}
+
+NOTIF_SVC="$STATE_DIR/org.kde.plasma.Notifications.service"
+DOCS_SVC="$STATE_DIR/org.freedesktop.portal.Documents.service"
+KDECONNECT_SVC="$STATE_DIR/org.kde.kdeconnect.service"
+KSPLASH_SVC="$STATE_DIR/org.kde.KSplash.service"
+make_stub_dbus_service "org.freedesktop.Notifications" "$NOTIF_SVC"
+make_stub_dbus_service "org.freedesktop.portal.Documents" "$DOCS_SVC"
+make_stub_dbus_service "org.kde.kdeconnect" "$KDECONNECT_SVC"
+make_stub_dbus_service "org.kde.KSplash" "$KSPLASH_SVC"
 
 # Prefer session geometry injected directly by Waydeck's plugin contract;
 # fall back to Web UI /api/status or static defaults when invoked manually.
@@ -132,6 +237,23 @@ except Exception:
   fi
 fi
 
+# On multi-GPU hosts (e.g. Intel Xe iGPU + AMD discrete GPU), pin KWin & Plasma to the
+# discrete AMD GPU so OpenGL/Vulkan compositing stays zero-copy on the same GPU as Waydeck's encoder.
+if [[ -z "${DRI_PRIME:-}" && -z "${MESA_VK_DEVICE_SELECT:-}" ]]; then
+  for card in /sys/class/drm/card[0-9]*/device; do
+    [[ "$card" == *-* ]] && continue
+    [[ -f "$card/vendor" && -f "$card/device" ]] || continue
+    vid="$(cat "$card/vendor" 2>/dev/null || true)"
+    did="$(cat "$card/device" 2>/dev/null || true)"
+    if [[ "$vid" == "0x1002" ]]; then
+      pci="$(basename "$(readlink -f "$card")")"
+      export DRI_PRIME="pci-${pci//[:.]/_}"
+      export MESA_VK_DEVICE_SELECT="${vid#0x}:${did#0x}"
+      break
+    fi
+  done
+fi
+
 # Inner session script executed inside nested KWin once its Wayland + XWayland sockets are ready.
 INNER_SCRIPT="$STATE_DIR/kde-inner-session.sh"
 cat > "$INNER_SCRIPT" <<'EOF'
@@ -150,10 +272,18 @@ export QT_QPA_PLATFORM=wayland
 export GDK_BACKEND=wayland,x11
 export SDL_VIDEODRIVER=wayland,x11
 export SDL_AUDIODRIVER=pulseaudio
+export GTK_USE_PORTAL=0
+export NO_AT_BRIDGE=1
+export QT_LOGGING_RULES="*.debug=false;qt.qpa.*=false"
 
-# Do not launch host desktop autostart items; start only the Plasma shell (panel, menu, wallpaper).
+# Only build ksycoca6 cache if missing (or incrementally in background) to keep startup fast.
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
 if command -v kbuildsycoca6 >/dev/null 2>&1; then
-  kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+  if ! compgen -G "$CACHE_DIR/ksycoca6_*" >/dev/null 2>&1; then
+    kbuildsycoca6 >/dev/null 2>&1 || true
+  else
+    kbuildsycoca6 >/dev/null 2>&1 &
+  fi
 fi
 
 exec plasmashell --no-respawn
@@ -169,6 +299,9 @@ rm -f "$RUNTIME_DIR/$NESTED_SOCKET" "$RUNTIME_DIR/$NESTED_SOCKET.lock"
 # errors and host ~/.config/* is never touched), while all non-KDE entries are symlinked
 # to the real $HOME/.config/* (no bind-mount over $HOME/.config, so zero symlink loops!).
 export XDG_CONFIG_HOME="$KDE_XDG_DIR"
+export GTK_USE_PORTAL=0
+export NO_AT_BRIDGE=1
+export QT_LOGGING_RULES="*.debug=false;qt.qpa.*=false"
 # Force KWin 6's nested Wayland backend to composite wallpaper + panel + windows + cursor
 # into a SINGLE primary framebuffer instead of splitting them across multiple wl_subsurface
 # overlay/cursor planes (which would otherwise flicker between wallpaper, panel, and cursor
@@ -176,14 +309,24 @@ export XDG_CONFIG_HOME="$KDE_XDG_DIR"
 export KWIN_USE_OVERLAYS=0
 export KWIN_FORCE_SW_CURSOR=1
 export KWIN_DRM_NO_DIRECT_SCANOUT=1
-BWRAP_ARGS=(--dev-bind / / --tmpfs /tmp/.X11-unix)
-if [[ -f /usr/share/dbus-1/services/org.kde.plasma.Notifications.service ]]; then
-  BWRAP_ARGS+=(--ro-bind "$NOTIF_SVC" /usr/share/dbus-1/services/org.kde.plasma.Notifications.service)
-fi
+BWRAP_ARGS=(--die-with-parent --dev-bind / / --tmpfs /tmp/.X11-unix)
+for pair in \
+  "$NOTIF_SVC:/usr/share/dbus-1/services/org.kde.plasma.Notifications.service" \
+  "$DOCS_SVC:/usr/share/dbus-1/services/org.freedesktop.portal.Documents.service" \
+  "$KDECONNECT_SVC:/usr/share/dbus-1/services/org.kde.kdeconnect.service" \
+  "$KSPLASH_SVC:/usr/share/dbus-1/services/org.kde.KSplash.service"
+do
+  src="${pair%%:*}"
+  dst="${pair#*:}"
+  if [[ -f "$dst" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$src" "$dst")
+  fi
+done
 
 echo "Starting isolated nested KDE Plasma (${WIDTH}x${HEIGHT}) inside ${PARENT_WL} -> ${NESTED_SOCKET}"
 echo "  Plugin state   : $STATE_DIR"
 echo "  KDE config dir : $KDE_XDG_DIR"
+echo "  GPU pin        : DRI_PRIME=${DRI_PRIME:-auto} MESA_VK_DEVICE_SELECT=${MESA_VK_DEVICE_SELECT:-auto}"
 echo "  Game saves     : shared from $HOME"
 echo "  Audio sink     : ${PULSE_SINK:-waydeck-sink}"
 
